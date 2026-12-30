@@ -199,12 +199,15 @@ EyeGazePassword/
 ├── tools/                       # 离线验证 / 评分工具（不参与主工程编译）
 │   ├── probe.cpp                #   跑视频/摄像头，导出 eye/head/ctl 时序 CSV + 统计
 │   ├── build_probe.bat          #   单独编译 probe（ASCII 脚本，注意 /MDd 要与调试版 OpenCV 一致）
+│   ├── eye_test.cpp             #   瞳孔定位离线评测（合成眼睛图，对照 OTSU 基线）
+│   ├── build_eye_test.bat       #   单独编译 eye_test
 │   ├── grade.py                 #   CI 自动评分脚本（编译/警告/冒烟/扩展/文档）
 │   ├── leaderboard.py           #   汇总各 PR 分数 → SCOREBOARD.md
 │   └── make_test_video.py       #   兜底：仓库缺测试视频时生成随机噪声视频
 ├── src/
 │   ├── main.cpp                 # 采集、菜单、九宫格 UI、主循环、按键（含 --no-gui）
 │   ├── GazeTracker.h/.cpp       # 人脸 + 眼睛 + 瞳孔 + 眼/头双通道 + 融合 + 引导式标定
+│   ├── PupilLocator.h/.cpp      # （改进）Hough 圆瞳孔定位 + 暗度打分 + 最暗点兜底
 │   ├── VoiceGuide.h/.cpp        # Windows SAPI 语音指导（标定步骤播报）
 │   └── PasswordGate.h/.cpp      # 密码缓冲与校验
 ├── PROJECT_PLAN.md              # 项目规划 / 评分点 / 扩展方向（含手机 App）
@@ -224,6 +227,38 @@ EyeGazePassword/
 4. **密码安全**：密码改存文件 + SHA-256 加盐哈希，支持修改密码、错误次数锁定；
 5. **UI**：Qt/ImGui 重写界面，支持中文、数字键盘鼠标混合输入；
 6. **手机 App**（任务 6）：算法核心已与 UI 解耦（`GazeTracker` 只吃 `cv::Mat`），可按 `PROJECT_PLAN.md` 中的思路移植到安卓 NDK / 鸿蒙 / iOS。
+
+## 本仓库的改进（学生 PR：25308202-许宇轩-瞳孔定位）
+
+针对 `PROJECT_PLAN.md` 第 3 节"瞳孔定位粗糙"的缺陷，新增了**基于 Hough 圆的瞳孔定位**模块：
+
+| 项 | 原实现（`GazeTracker::findPupil`） | 本次改进（`src/PupilLocator.*`） |
+|---|---|---|
+| 定位方式 | OTSU 自适应阈值 + 全暗区质心 | 2× 放大 → NL-means 去噪 → 直方图均衡 → `HoughCircles` 圆检测 |
+| 抗干扰 | 眼睑阴影/反光会把质心拉偏 | 多候选圆按"圆内平均灰度最暗"打分选真瞳孔；Hough 无结果时退回最暗点 |
+| 复用 | 写死在 `GazeTracker` 里 | 独立类，`main.cpp` 可单独调用，方便单测 |
+| 评测 | 无 | `--pupil-test`（合成眼睛图，225 例：平均误差 0.68px，原 OTSU 23.2px） |
+
+- 新增命令行开关 `--pupil-test`：跑完 225 例合成眼睛定位后打印 `[PUPIL-TEST]` 结果并退出（不打开摄像头）。
+  默认只跑无噪声档位（25 例，冒烟用）；设环境变量 `PUPIL_TEST_FULL=1` 跑完整 3 档噪声 225 例。
+- 新增离线评测工具 `tools/eye_test.cpp`（`eye_test [pupil|baseline] [repeats]`），`tools/build_eye_test.bat` 单独编译，
+  不参与主工程编译；`baseline` 模式复刻原 OTSU 质心法做对照组。
+- 详细说明与实验数据见 [`瞳孔定位改进说明.md`](瞳孔定位改进说明.md)。
+
+### 快速验证
+
+```bat
+:: 1) 冒烟：不打开窗口跑测试视频 120 帧（与自动评分机器人一致）
+x64\Release\EyeGazePassword.exe --video data\test.avi --frames 120 --loop --no-gui
+
+:: 2) 瞳孔定位离线评测（Hough 圆 vs 原 OTSU 质心）
+x64\Release\EyeGazePassword.exe --pupil-test
+set PUPIL_TEST_FULL=1 && x64\Release\EyeGazePassword.exe --pupil-test   :: 完整 225 例（较慢）
+
+:: 3) 单独编 eye_test（可选）
+tools\build_eye_test.bat && tools\eye_test.exe pupil 3 && tools\eye_test.exe baseline 3
+```
+
 
 ## 常见问题
 

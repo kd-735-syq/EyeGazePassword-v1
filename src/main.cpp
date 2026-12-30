@@ -12,6 +12,7 @@
 #include "GazeTracker.h"
 #include "PasswordGate.h"
 #include "VoiceGuide.h"
+#include "PupilLocator.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -341,6 +342,68 @@ static int autoPickCamera()
     return 0;
 }
 
+// 合成一只眼睛（160x64），pc 为瞳孔中心真值；用于 --pupil-test 离线评测瞳孔定位。
+static cv::Mat makeSyntheticEye(const cv::Point& pc, double noiseSigma, int seed)
+{
+    const int W = 160, H = 64;
+    const int kIrisR = 17, kPupilR = 7;
+    cv::Mat img(H, W, CV_8UC3, cv::Scalar(205, 195, 185));            // 皮肤
+    cv::ellipse(img, cv::Point(W / 2, H / 2), cv::Size(68, 24), 0, 0, 360,
+                cv::Scalar(240, 240, 245), cv::FILLED, cv::LINE_AA);  // 巩膜
+    cv::circle(img, pc, kIrisR, cv::Scalar(120, 70, 40), cv::FILLED, cv::LINE_AA);  // 虹膜
+    cv::circle(img, pc, kPupilR, cv::Scalar(25, 25, 25), cv::FILLED, cv::LINE_AA);  // 瞳孔
+    cv::circle(img, cv::Point(pc.x - 3, pc.y - 3), 2, cv::Scalar(255, 255, 255),
+               cv::FILLED, cv::LINE_AA);                              // 高光
+    img(cv::Rect(0, 0, W, 10)) *= 0.55;                               // 上眼睑阴影
+    for (int y = 10; y < 16; ++y)
+        img(cv::Rect(0, y, W, 1)) *= 1.0 - 0.08 * (16 - y);
+    if (noiseSigma > 0) {
+        cv::Mat noise(img.size(), CV_8UC3);
+        cv::RNG rng((uint64_t)seed * 2654435761u + 12345u);
+        rng.fill(noise, cv::RNG::NORMAL, 0, noiseSigma);
+        cv::add(img, noise, img);
+    }
+    return img;
+}
+
+// --pupil-test：用合成眼睛图评测 PupilLocator（Hough 圆）的定位误差。
+// 5x5 瞳孔位置网格 × 3 档噪声（0/6/12 灰度级）× 每位置 3 次，完整共 225 例。
+static int runPupilTest()
+{
+    PupilLocator locator;
+    const int offs[5] = { -24, -12, 0, 12, 24 };
+    const double noiseLevels[3] = { 0.0, 6.0, 12.0 };
+    const int repeats = 3;
+    // 不加噪声档位（25 个位置 x 3 次）即可体现精度；加噪声档位很慢（NL-means），
+    // 仅在需要完整评测时由环境变量 PUPIL_TEST_FULL=1 打开
+    const bool full = std::getenv("PUPIL_TEST_FULL") != nullptr;
+    const int nNoise = full ? 3 : 1;
+    double sumErr = 0, maxErr = 0;
+    int nOk = 0, nTotal = 0, nHough = 0;
+    for (int dy : offs) {
+        for (int dx : offs) {
+            cv::Point pc(160 / 2 + dx, 64 / 2 + dy);
+            for (int n = 0; n < nNoise; ++n) {
+                for (int k = 0; k < repeats; ++k) {
+                    cv::Mat eye = makeSyntheticEye(pc, noiseLevels[n], dx * 31 + dy * 7 + k * 13);
+                    PupilResult r = locator.locate(eye);
+                    ++nTotal;
+                    if (!r.found) continue;
+                    ++nOk;
+                    if (r.viaHough) ++nHough;
+                    double e = std::hypot(r.center.x - pc.x, r.center.y - pc.y);
+                    sumErr += e;
+                    if (e > maxErr) maxErr = e;
+                }
+            }
+        }
+    }
+    std::cout << "[PUPIL-TEST] method=Hough  cases=" << nTotal << "  found=" << nOk
+              << "  avgErr=" << (nOk ? sumErr / nOk : 0.0) << " px"
+              << "  maxErr=" << maxErr << " px  viaHough=" << nHough << "\n";
+    return nOk == nTotal ? 0 : 1;
+}
+
 int main(int argc, char** argv)
 {
     int camIndex = 0;
@@ -350,6 +413,7 @@ int main(int argc, char** argv)
     bool autoCalib = false;     // --calibrate：启动即进入引导式标定
     bool loopVideo = false;     // --loop：循环播放视频，便于无摄像头验证标定
     bool noGui = false;         // --no-gui：不创建窗口/不渲染（CI 冒烟测试、纯算法验证用）
+    bool pupilTest = false;     // --pupil-test：离线评测瞳孔定位后退出
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--camera" && i + 1 < argc)      { camIndex = std::atoi(argv[++i]); camSpecified = true; }
@@ -358,7 +422,10 @@ int main(int argc, char** argv)
         else if (a == "--calibrate")              { autoCalib = true; }
         else if (a == "--loop")                   { loopVideo = true; }
         else if (a == "--no-gui")                 { noGui = true; }
+        else if (a == "--pupil-test")             { pupilTest = true; }
     }
+    if (pupilTest)
+        return runPupilTest();
 
     GazeTracker tracker;
     std::string cascadeDir = findCascadeDir();

@@ -184,12 +184,13 @@ static const char* ctrlName(ControlMode m)
     switch (m) {
     case ControlMode::EyeOnly:  return "EYE ONLY";
     case ControlMode::HeadOnly: return "HEAD ONLY";
+    case ControlMode::Relative: return "RELATIVE";
     default:                    return "FUSED";
     }
 }
 static ControlMode nextCtrl(ControlMode m)
 {
-    return (ControlMode)(((int)m + 1) % 3);
+    return (ControlMode)(((int)m + 1) % 4);
 }
 
 // 在摄像头上画检测框、视线十字，以及头/眼/融合三个方向向量
@@ -495,8 +496,14 @@ int main(int argc, char** argv)
     int calibCooldown = 0;   // 标定结束后短暂禁止选格，避免残留视线误选
     int calibToast = 0;      // “标定完成”提示持续时间（帧）
 
+    // ---------- RELATIVE 模式：中性位置标定（移植自本地项目的 2.5s 中性标定） ----------
+    bool neutralCalibActive = false;   // 是否正在采集中性位置
+    float neutralTimer = 0.0f;         // 已采集时长（秒）
+    const float kNeutralDuration = 2.5f;   // 自然坐姿保持 2.5 秒
+
     cv::Mat frame;
     int frameNo = 0;
+    double tPrev = (double)cv::getTickCount();   // 上一帧时间戳（算 dt 用）
     while (true) {
         cap >> frame;
         if (frame.empty()) {
@@ -512,6 +519,31 @@ int main(int argc, char** argv)
         cv::flip(frame, frame, 1); // 镜像，符合照镜子习惯
 
         TrackResult tr = tracker.process(frame);
+
+        // ---------- RELATIVE 模式：中性位置采集（自然坐姿保持 2.5s） ----------
+        {
+            double tNow = (double)cv::getTickCount();
+            float dt = (float)((tNow - tPrev) / cv::getTickFrequency());
+            tPrev = tNow;
+            if (dt < 0 || dt > 0.5f) dt = 1.0f / 30.0f;
+
+            if (neutralCalibActive) {
+                if (!tr.faceFound) {
+                    neutralTimer = 0.0f;                    // 丢脸：重新计时
+                } else {
+                    tracker.addNeutralSample(tr.relSignal);
+                    neutralTimer += dt;
+                }
+                if (neutralTimer >= kNeutralDuration) {
+                    tracker.finishNeutralCalibration();
+                    neutralCalibActive = false;
+                    std::cout << "[NEUTRAL] calibrated: signal=("
+                              << tracker.neutralSignal().x << ", " << tracker.neutralSignal().y
+                              << ")  gain=" << tracker.relativeGain() << "\n" << std::flush;
+                    tracker.saveCalibration(calibPath);   // 中性位置一并落盘
+                }
+            }
+        }
 
         // 首帧检测已完成（OpenCV 并行后端已初始化），此时再初始化 SAPI
         // （--no-gui 的 CI 冒烟测试不初始化语音，避免无人值守时播报）
@@ -596,9 +628,11 @@ int main(int argc, char** argv)
 
         if (calibCooldown > 0) --calibCooldown;
 
+        // RELATIVE 模式且标定中：不选格，等中性位采集完成
+        bool relCalibrating = neutralCalibActive;
         int curR = -1, curC = -1;
         // 标定中/冷却期不选格；没脸时不选格，避免视线归零后自动"选 5"
-        bool aiming = !tracker.isCalibrating() && calibCooldown <= 0
+        bool aiming = !tracker.isCalibrating() && !relCalibrating && calibCooldown <= 0
                    && tr.faceFound && gazeToCell(tr.gaze, curR, curC);
         // 简单防抖：连续 3 帧落在同一格才算数
         static int lastR = -1, lastC = -1, same = 0;
@@ -620,19 +654,29 @@ int main(int argc, char** argv)
                      tracker.poseEnabled() ? (tr.poseFresh ? "on" : "hold") : "off");
             cv::putText(canvas, dbg, cv::Point(10, 106),
                         cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(255, 255, 0), 1);
+            // RELATIVE 模式：显示归一化信号、中性位与增益（+/- 调灵敏度，N/C 重标）
+            if (tracker.controlMode() == ControlMode::Relative) {
+                snprintf(dbg, sizeof(dbg), "relSig=(%.3f,%.3f)  neutral=(%.3f,%.3f)  gain=%.2f%s",
+                         tr.relSignal.x, tr.relSignal.y,
+                         tracker.neutralSignal().x, tracker.neutralSignal().y,
+                         tracker.relativeGain(),
+                         tracker.neutralCalibrated() ? "" : "  (N to calibrate)");
+                cv::putText(canvas, dbg, cv::Point(10, 128),
+                            cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 255, 0), 1);
+            }
 
             // 原始值与标定状态：调眼/头标定时看这一行
             snprintf(dbg, sizeof(dbg), "rawEye=(%.2f,%.2f) rawHead=(%.2f,%.2f) calib=%s voice=%s%s",
                      tr.rawEye.x, tr.rawEye.y, tr.rawHead.x, tr.rawHead.y,
                      calibStateName(tracker), voice.enabled() ? "ON" : "OFF",
                      tracker.isCalibrating() ? "  CALIBRATING" : "");
-            cv::putText(canvas, dbg, cv::Point(10, 128),
+            cv::putText(canvas, dbg, cv::Point(10, 148),
                         cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 220, 220), 1);
             const CalibData& cd = tracker.calibration();
             if (cd.eyeValid || cd.headValid) {
                 snprintf(dbg, sizeof(dbg), "eScale=(%.2f,%.2f)  hScale=(%.2f,%.2f)",
                          cd.eyeScale.x, cd.eyeScale.y, cd.headScale.x, cd.headScale.y);
-                cv::putText(canvas, dbg, cv::Point(10, 148),
+                cv::putText(canvas, dbg, cv::Point(10, 168),
                             cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 220, 220), 1);
             }
         }
@@ -640,10 +684,21 @@ int main(int argc, char** argv)
         int picked = drawGrid(canvas, grid, curR, curC, stable);
         if (tracker.isCalibrating())
             drawCalibration(canvas, grid, tracker);
+        // RELATIVE 模式中性位标定：进度提示（自然坐姿保持 2.5s）
+        if (neutralCalibActive) {
+            float p = std::min(1.0f, neutralTimer / kNeutralDuration);
+            cv::rectangle(canvas, cv::Rect(30, canvas.rows - 80, canvas.cols - 60, 20),
+                          cv::Scalar(80, 80, 80), 2);
+            cv::rectangle(canvas, cv::Rect(30, canvas.rows - 80, (int)((canvas.cols - 60) * p), 20),
+                          cv::Scalar(0, 255, 0), cv::FILLED);
+            cv::putText(canvas, "NEUTRAL CALIBRATION - sit naturally, face the screen...",
+                        cv::Point(30, canvas.rows - 90), cv::FONT_HERSHEY_SIMPLEX, 0.6,
+                        cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
+        }
 
         // ---------- 任务5：密码输入 ----------
         // 宫格数字 1~9 对应密码按键；演示密码为 1234
-        if (picked > 0 && !tracker.isCalibrating()) {
+        if (picked > 0 && !tracker.isCalibrating() && !neutralCalibActive) {
             if (passwordMode) {
                 gate.inputDigit((char)('0' + picked));
                 std::cout << "[KEY] " << picked << "  password=" << gate.entered() << "\n";
@@ -711,6 +766,13 @@ int main(int argc, char** argv)
             if (g_menuCmd == 3) {                                // 切换控制模式
                 tracker.setControlMode(nextCtrl(tracker.controlMode()));
                 std::cout << "[CTRL] " << ctrlName(tracker.controlMode()) << "\n";
+                // 切到 RELATIVE 且还没标过中性位置：自动开始 2.5s 中性位标定
+                if (tracker.controlMode() == ControlMode::Relative && !tracker.neutralCalibrated()) {
+                    tracker.beginNeutralCalibration();
+                    neutralCalibActive = true;
+                    neutralTimer = 0.0f;
+                    std::cout << "[NEUTRAL] calibrating: sit naturally for 2.5s\n" << std::flush;
+                }
                 g_menuCmd = 0;
             }
             if (g_menuCmd == 4) {                                // 重取零位/中立位
@@ -753,15 +815,43 @@ int main(int argc, char** argv)
                 passwordMode = !passwordMode;
                 gate.clear();
             }
-            if (key == 'h' || key == 'H') {                      // 切换控制模式：融合/眼睛/头部
+            if (key == 'h' || key == 'H') {                      // 切换控制模式：融合/眼睛/头部/相对
                 tracker.setControlMode(nextCtrl(tracker.controlMode()));
                 std::cout << "[CTRL] " << ctrlName(tracker.controlMode()) << "\n";
+                // 切到 RELATIVE 且还没标过中性位置：自动开始 2.5s 中性位标定
+                if (tracker.controlMode() == ControlMode::Relative && !tracker.neutralCalibrated()) {
+                    tracker.beginNeutralCalibration();
+                    neutralCalibActive = true;
+                    neutralTimer = 0.0f;
+                    std::cout << "[NEUTRAL] calibrating: sit naturally for 2.5s\n" << std::flush;
+                }
             }
             if (key == 'c' || key == 'C') {                      // 重取零位
                 tracker.recenterCalibration();
                 if (tracker.calibrationValid()) tracker.saveCalibration(calibPath);
                 std::cout << "[CALIB] zero recentered\n";
                 voice.say(L"已重新取零位。", L"Zero position recentered.");
+                // RELATIVE 模式下 C 也重取中性位置
+                if (tracker.controlMode() == ControlMode::Relative) {
+                    tracker.beginNeutralCalibration();
+                    neutralCalibActive = true;
+                    neutralTimer = 0.0f;
+                    std::cout << "[NEUTRAL] recalibrating: sit naturally for 2.5s\n" << std::flush;
+                }
+            }
+            if (key == 'n' || key == 'N') {                      // 开始中性位置标定（RELATIVE 模式）
+                tracker.beginNeutralCalibration();
+                neutralCalibActive = true;
+                neutralTimer = 0.0f;
+                std::cout << "[NEUTRAL] calibrating: sit naturally for 2.5s\n" << std::flush;
+            }
+            if (key == '+' || key == '=') {                      // RELATIVE 模式增益 +
+                tracker.setRelativeGain(tracker.relativeGain() + 0.25f);
+                std::cout << "[NEUTRAL] gain=" << tracker.relativeGain() << "\n";
+            }
+            if (key == '-') {                                    // RELATIVE 模式增益 -
+                tracker.setRelativeGain(tracker.relativeGain() - 0.25f);
+                std::cout << "[NEUTRAL] gain=" << tracker.relativeGain() << "\n";
             }
             if (key == 'p' || key == 'P') {                      // 头部转角项开关（调符号用）
                 tracker.setPoseEnabled(!tracker.poseEnabled());

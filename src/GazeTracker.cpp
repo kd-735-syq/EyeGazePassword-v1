@@ -259,7 +259,7 @@ void GazeTracker::finishCalibration()
 
 bool GazeTracker::saveCalibration(const std::string& path) const
 {
-    if (!calib_.eyeValid && !calib_.headValid) return false;
+    if (!calib_.eyeValid && !calib_.headValid && !neutralCalibrated_) return false;
     cv::FileStorage fs(path, cv::FileStorage::WRITE);
     if (!fs.isOpened()) return false;
     fs << "eyeValid"   << (int)calib_.eyeValid;
@@ -268,6 +268,10 @@ bool GazeTracker::saveCalibration(const std::string& path) const
     fs << "eyeScale"   << calib_.eyeScale;
     fs << "headCenter" << calib_.headCenter;
     fs << "headScale"  << calib_.headScale;
+    // RELATIVE 模式的中性位置与增益（由 N/C 标定）
+    fs << "neutralValid" << (int)neutralCalibrated_;
+    fs << "neutralSignal" << neutralSignal_;
+    fs << "relativeGain"  << relativeGain_;
     return true;
 }
 
@@ -289,7 +293,16 @@ bool GazeTracker::loadCalibration(const std::string& path)
         d.eyeValid = false;
     if (d.headValid && (d.headScale.x < kMinHeadScale || d.headScale.y < kMinHeadScale))
         d.headValid = false;
-    if (!d.eyeValid && !d.headValid) return false;
+    // RELATIVE 模式中性位置（旧文件没有该字段时保持默认，不影响原逻辑）
+    int nv = 0;
+    cv::FileNode fn = fs["neutralValid"];
+    if (!fn.empty()) {
+        fn >> nv;
+        fs["neutralSignal"] >> neutralSignal_;
+        fs["relativeGain"]  >> relativeGain_;
+        neutralCalibrated_ = (nv != 0);
+    }
+    if (!d.eyeValid && !d.headValid && !neutralCalibrated_) return false;
     calib_ = d;
     return true;
 }
@@ -436,6 +449,7 @@ TrackResult GazeTracker::process(const cv::Mat& frame)
         res.rawEye = rawEye_;
         res.rawHead = rawHead_;
         res.gaze = lastCtl_;
+        res.relSignal = lastRelSignal_;
         return res;
     }
 
@@ -515,6 +529,10 @@ TrackResult GazeTracker::process(const cv::Mat& frame)
     // ---------- 引导式标定采集：眼/头原始值都算完之后推进 ----------
     updateCalibration(rawEye_, headRaw, n > 0, true);
 
+    // ---------- 相对增益头控信号（RELATIVE 模式用） ----------
+    res.relSignal = relativeSignal(res, frame.size());
+    lastRelSignal_ = res.relSignal;
+
     // ---------- 任务4c：融合 ----------
     // 小角度下世界坐标视线 ≈ 头姿角 + 眼球角，所以两条通道直接加权求和：
     // 两个分量同向运动（正常"看向哪就转到哪"）时量程与纯眼睛基本一致；
@@ -523,6 +541,14 @@ TrackResult GazeTracker::process(const cv::Mat& frame)
     switch (mode_) {
     case ControlMode::EyeOnly:  ctl = res.gazeEye;  break;
     case ControlMode::HeadOnly: ctl = res.gazeHead; break;
+    case ControlMode::Relative: {
+        // 相对增益头控：cursor[0,1] = 0.5 + gain*(signal-neutral)，
+        // 再换算到本框架 [-1,1] 控制量。
+        cv::Point2f cur = mapRelative(res.relSignal);
+        ctl = cv::Point2f(std::max(-1.f, std::min(1.f, (cur.x - 0.5f) * 2.f)),
+                          std::max(-1.f, std::min(1.f, (cur.y - 0.5f) * 2.f)));
+        break;
+    }
     case ControlMode::Fused:
     default:
         ctl = cv::Point2f(kEyeWeight * res.gazeEye.x  + kHeadWeight * res.gazeHead.x,
@@ -534,4 +560,98 @@ TrackResult GazeTracker::process(const cv::Mat& frame)
     lastCtl_ = ctl;
     res.gaze = ctl;
     return res;
+}
+
+// ==================== 相对增益头控（RELATIVE 模式） ====================
+// 移植自学生项目（25308202 许宇轩）的 HeadPoseEstimator + GazeMapper：
+// 1) 标定：正对屏幕自然坐姿保持若干秒，采集中性位置（去极值平均，剔除 20% 两端的异常样本）
+// 2) 运行时：cursor[0,1] = 0.5 + gain * (signal - neutral)，死区 0.015，超出 [0,1] 裁剪
+// 3) 信号：双眼中点优先（比人脸中心更稳、对转头响应更好），没有双眼时退回人脸中心
+
+void GazeTracker::beginNeutralCalibration()
+{
+    neutralSamples_.clear();
+    neutralCalibrated_ = false;
+}
+
+void GazeTracker::addNeutralSample(const cv::Point2f& signal)
+{
+    neutralSamples_.push_back(signal);
+}
+
+bool GazeTracker::finishNeutralCalibration()
+{
+    if (neutralSamples_.empty()) {
+        neutralCalibrated_ = false;
+        return false;
+    }
+    // 去极值平均：剔除 20% 最偏的样本，避免标定时偶尔的头部偏移拉偏中性位置
+    size_t n = neutralSamples_.size();
+    std::vector<cv::Point2f> sorted = neutralSamples_;
+    std::sort(sorted.begin(), sorted.end(),
+              [](const cv::Point2f& a, const cv::Point2f& b) {
+                  return (a.x + a.y) < (b.x + b.y);
+              });
+    size_t lo = n / 5;
+    size_t hi = n - n / 5;
+    if (hi <= lo) { lo = 0; hi = n; }
+
+    cv::Point2f avg(0, 0);
+    int cnt = 0;
+    for (size_t i = lo; i < hi; ++i) {
+        avg += sorted[i];
+        ++cnt;
+    }
+    avg *= (1.0f / (float)cnt);
+    neutralSignal_ = avg;
+    neutralCalibrated_ = true;
+    return true;
+}
+
+cv::Point2f GazeTracker::mapRelative(const cv::Point2f& signal) const
+{
+    // 相对中性位置的偏移
+    float dx = signal.x - neutralSignal_.x;
+    float dy = signal.y - neutralSignal_.y;
+
+    // 死区：小于死区半径的偏移归零，中心附近不发飘（与本地项目 dead=0.015 一致）
+    const float dead = 0.015f;
+    float mag = std::sqrt(dx * dx + dy * dy);
+    if (mag < dead) {
+        dx = 0.0f;
+        dy = 0.0f;
+    } else {
+        // 死区外减去死区半径，过渡平滑（无跳变）
+        float scale = (mag - dead) / mag;
+        dx *= scale;
+        dy *= scale;
+    }
+
+    float x = 0.5f + relativeGain_ * dx;
+    float y = 0.5f + relativeGain_ * dy;
+    x = std::max(0.0f, std::min(1.0f, x));
+    y = std::max(0.0f, std::min(1.0f, y));
+    return cv::Point2f(x, y);
+}
+
+cv::Point2f GazeTracker::relativeSignal(const TrackResult& r, const cv::Size& frameSize) const
+{
+    float W = (float)frameSize.width;
+    float H = (float)frameSize.height;
+    if (W <= 0 || H <= 0) return cv::Point2f(0.5f, 0.5f);
+
+    // 双眼中点（若检到两只眼）
+    bool hasEyes = r.eyes.size() >= 2;
+    cv::Point2f ref;
+    if (hasEyes) {
+        const EyeInfo* e0 = &r.eyes[0];
+        const EyeInfo* e1 = &r.eyes[1];
+        cv::Point2f c0(e0->box.x + e0->box.width * 0.5f, e0->box.y + e0->box.height * 0.5f);
+        cv::Point2f c1(e1->box.x + e1->box.width * 0.5f, e1->box.y + e1->box.height * 0.5f);
+        ref = (c0 + c1) * 0.5f;
+    } else {
+        ref = cv::Point2f(r.faceBox.x + r.faceBox.width * 0.5f,
+                          r.faceBox.y + r.faceBox.height * 0.5f);
+    }
+    return cv::Point2f(ref.x / W, ref.y / H);
 }

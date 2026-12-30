@@ -84,6 +84,10 @@ public:
     // 相对控制映射：cursor[0,1] = 0.5 + gain * (signal - neutral)，带死区
     //   signal 为归一化双眼中点坐标；返回归一化屏幕坐标 [0,1]（已裁剪）
     cv::Point2f mapRelative(const cv::Point2f& signal) const;
+    // 相对控制输出（含 EMA 平滑）：cursor 经指数滑动平均后再交给九宫格，
+    // 压掉单帧检测抖动；重标/切换模式时调用 resetRelativeSmooth() 清掉旧状态
+    cv::Point2f mapRelativeSmoothed(const cv::Point2f& signal);
+    void resetRelativeSmooth() { relSmoothInit_ = false; relSmooth_ = cv::Point2f(0.5f, 0.5f); }
     void setRelativeGain(float g) { relativeGain_ = g; }
     float relativeGain() const { return relativeGain_; }
     // 相对控制用的信号：优先双眼中点（与本地项目一致），否则人脸中心；返回归一化 [0,1]
@@ -185,6 +189,8 @@ private:
     std::vector<cv::Point2f> neutralSamples_; // 中性位置采样
     bool neutralCalibrated_ = false;
     cv::Point2f lastRelSignal_{0.5f, 0.5f};   // 最近一次相对信号（丢脸时保持）
+    cv::Point2f relSmooth_{0.5f, 0.5f};       // EMA 平滑后的相对光标（[0,1]）
+    bool relSmoothInit_ = false;              // 首帧直接取当前值，避免从 (0.5,0.5) 爬上来
 
     // ---------- 输出 ----------
     cv::Point2f lastCtl_{0.f, 0.f};

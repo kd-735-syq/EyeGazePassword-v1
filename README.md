@@ -68,6 +68,7 @@ x64\Debug\EyeGazePassword.exe --video data\headmove.avi --calibrate --frames 700
 > `--calibrate`：启动即进入引导式标定；`--frames N`：只处理 N 帧后退出；
 > `--loop`：循环播放视频（无摄像头时验证标定流程用）；
 > `--no-gui`：不创建窗口、不渲染，只跑算法管线（GitHub Actions 冒烟测试用）。
+> `--control fused|eye|head|relative`：启动时的控制模式（默认 fused）。
 > 用视频播放时若提示缺少 `opencv_videoio_ffmpeg490_64.dll`，把 OpenCV `bin` 下的该 DLL
 > 复制到 exe 同级目录即可。
 
@@ -82,6 +83,8 @@ x64\Debug\EyeGazePassword.exe --video data\headmove.avi --calibrate --frames 700
 | `K` | 开始引导式标定：先眼 5 点、再头 5 点，完成后自动保存 |
 | `X` | 清除标定并删除 `data/calibration.yml`，回到自动量程 |
 | `C` | 重取零位（有标定时把当前姿态设为标定中心并保存） |
+| `N` | （RELATIVE 模式）开始 2.5s 中性位置标定 |
+| `+` / `-` | （RELATIVE 模式）调增益（默认 4.0，±0.25） |
 | `P` | 开关头部「转角项」（若转头方向反了，可先关掉只留平移项） |
 | `V` | 开关语音指导（标定全过程中文优先播报；无中文语音时自动用英文） |
 
@@ -254,10 +257,13 @@ EyeGazePassword/
 - **中性位置标定**：`N` 键（或 `H` 切到 RELATIVE 时自动开始）—— 正对屏幕、自然坐姿保持 **2.5 秒**，
   采集中性位置（去极值平均：剔除 20% 两端异常样本，避免偶尔的头部偏移拉偏）；
 - **相对控制**：`cursor[0,1] = 0.5 + gain × (signal − neutral)`，带死区 0.015（平滑过渡，中心不发飘），
-  结果映射回本框架的 `[-1,1]` 控制量；默认 `gain = 4.0`，`+` / `-` 键实时调灵敏度（±0.25）；
+  再过一层 EMA 平滑（`ema=0.5`，压掉单帧抖动），结果映射回本框架的 `[-1,1]` 控制量；
+  默认 `gain = 4.0`，`+` / `-` 键实时调灵敏度（±0.25）；
 - **持久化**：中性位置与增益写入 `data/calibration.yml`（`neutralValid/neutralSignal/relativeGain`），
   下次启动自动加载；`C` 键在 RELATIVE 模式下重取中性位置；
-- **切换**：`H` 键循环 融合 → 纯眼 → 纯头 → **RELATIVE** → 融合（菜单「模式 → 切换控制模式」同样可用）。
+- **切换**：`H` 键循环 融合 → 纯眼 → 纯头 → **RELATIVE** → 融合（菜单「模式 → 切换控制模式」同样可用）；
+  也可用 `--control relative` 启动参数直接进入 RELATIVE 模式（无 `calibration.yml` 时启动即自动开始 2.5s 标定）。
+- **信号眼选择**：取最宽的两只眼（与 `estimateHead` 一致），并要求大致同一水平线（纵向差 < 脸高 35%），否则退回人脸中心。
 
 详见 [`头动控制改进说明.md`](头动控制改进说明.md)。
 
@@ -275,7 +281,9 @@ set PUPIL_TEST_FULL=1 && x64\Release\EyeGazePassword.exe --pupil-test   :: 完�
 tools\build_eye_test.bat && tools\eye_test.exe pupil 3 && tools\eye_test.exe baseline 3
 
 :: 4) RELATIVE 模式：按 H 切到 RELATIVE（自动开始 2.5s 中性位标定），+/- 调增益，C 重取中性位
-x64\Release\EyeGazePassword.exe --video data\headmove.avi --loop
+x64\Release\EyeGazePassword.exe --video data\headmove.avi --loop --control relative
+:: 无界面验证（自动标定 + 选格日志）
+x64\Release\EyeGazePassword.exe --video data\headmove.avi --frames 200 --loop --no-gui --control relative
 ```
 
 

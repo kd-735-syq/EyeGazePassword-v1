@@ -108,6 +108,11 @@ void GazeTracker::clearCalibration()
     smoothGaze_ = cv::Point2f(0.f, 0.f);
     smoothHead_ = cv::Point2f(0.f, 0.f);
     lastCtl_ = cv::Point2f(0.f, 0.f);
+    // 相对增益头控的中性位置也一起清掉（X 键 = 清除全部标定）
+    neutralCalibrated_ = false;
+    neutralSignal_ = cv::Point2f(0.5f, 0.5f);
+    neutralSamples_.clear();
+    resetRelativeSmooth();
 }
 
 void GazeTracker::recenterCalibration()
@@ -120,6 +125,7 @@ void GazeTracker::recenterCalibration()
     smoothGaze_ = cv::Point2f(0.f, 0.f);
     smoothHead_ = cv::Point2f(0.f, 0.f);
     lastCtl_ = cv::Point2f(0.f, 0.f);
+    resetRelativeSmooth();
 }
 
 float GazeTracker::calibProgress() const
@@ -542,9 +548,9 @@ TrackResult GazeTracker::process(const cv::Mat& frame)
     case ControlMode::EyeOnly:  ctl = res.gazeEye;  break;
     case ControlMode::HeadOnly: ctl = res.gazeHead; break;
     case ControlMode::Relative: {
-        // 相对增益头控：cursor[0,1] = 0.5 + gain*(signal-neutral)，
+        // 相对增益头控：cursor[0,1] = 0.5 + gain*(signal-neutral)（含 EMA 平滑），
         // 再换算到本框架 [-1,1] 控制量。
-        cv::Point2f cur = mapRelative(res.relSignal);
+        cv::Point2f cur = mapRelativeSmoothed(res.relSignal);
         ctl = cv::Point2f(std::max(-1.f, std::min(1.f, (cur.x - 0.5f) * 2.f)),
                           std::max(-1.f, std::min(1.f, (cur.y - 0.5f) * 2.f)));
         break;
@@ -572,6 +578,7 @@ void GazeTracker::beginNeutralCalibration()
 {
     neutralSamples_.clear();
     neutralCalibrated_ = false;
+    resetRelativeSmooth();
 }
 
 void GazeTracker::addNeutralSample(const cv::Point2f& signal)
@@ -605,6 +612,7 @@ bool GazeTracker::finishNeutralCalibration()
     avg *= (1.0f / (float)cnt);
     neutralSignal_ = avg;
     neutralCalibrated_ = true;
+    resetRelativeSmooth();   // 新中性位生效：旧的平滑状态作废
     return true;
 }
 
@@ -634,20 +642,49 @@ cv::Point2f GazeTracker::mapRelative(const cv::Point2f& signal) const
     return cv::Point2f(x, y);
 }
 
+cv::Point2f GazeTracker::mapRelativeSmoothed(const cv::Point2f& signal)
+{
+    cv::Point2f cur = mapRelative(signal);
+    // 指数滑动平均（与本地项目的 ema_=0.5 一致）：当前值占 50%，历史占 50%，
+    // 压掉单帧检测抖动；首帧直接取当前值，避免光标从画面中心"爬"过来。
+    if (!relSmoothInit_) {
+        relSmooth_ = cur;
+        relSmoothInit_ = true;
+    } else {
+        relSmooth_ = relSmooth_ * 0.5f + cur * 0.5f;
+    }
+    return relSmooth_;
+}
+
 cv::Point2f GazeTracker::relativeSignal(const TrackResult& r, const cv::Size& frameSize) const
 {
     float W = (float)frameSize.width;
     float H = (float)frameSize.height;
     if (W <= 0 || H <= 0) return cv::Point2f(0.5f, 0.5f);
 
-    // 双眼中点（若检到两只眼）
-    bool hasEyes = r.eyes.size() >= 2;
+    // 双眼检测结果里可能混入假检出：取最宽的两只（与 estimateHead 一致），
+    // 并要求它们大致在同一水平线上（脸宽的 35% 内），否则退回人脸中心。
+    const EyeInfo* best[2] = {nullptr, nullptr};
+    for (const auto& e : r.eyes) {
+        if (!best[0] || e.box.width > best[0]->box.width) { best[1] = best[0]; best[0] = &e; }
+        else if (!best[1] || e.box.width > best[1]->box.width) { best[1] = &e; }
+    }
+    bool hasEyes = best[0] && best[1];
+    if (hasEyes) {
+        cv::Point2f c0(best[0]->box.x + best[0]->box.width * 0.5f,
+                       best[0]->box.y + best[0]->box.height * 0.5f);
+        cv::Point2f c1(best[1]->box.x + best[1]->box.width * 0.5f,
+                       best[1]->box.y + best[1]->box.height * 0.5f);
+        const float fh = (float)std::max(1, r.faceBox.height);
+        hasEyes = std::fabs(c0.y - c1.y) < 0.35f * fh;   // 大致同一水平线
+    }
+
     cv::Point2f ref;
     if (hasEyes) {
-        const EyeInfo* e0 = &r.eyes[0];
-        const EyeInfo* e1 = &r.eyes[1];
-        cv::Point2f c0(e0->box.x + e0->box.width * 0.5f, e0->box.y + e0->box.height * 0.5f);
-        cv::Point2f c1(e1->box.x + e1->box.width * 0.5f, e1->box.y + e1->box.height * 0.5f);
+        cv::Point2f c0(best[0]->box.x + best[0]->box.width * 0.5f,
+                       best[0]->box.y + best[0]->box.height * 0.5f);
+        cv::Point2f c1(best[1]->box.x + best[1]->box.width * 0.5f,
+                       best[1]->box.y + best[1]->box.height * 0.5f);
         ref = (c0 + c1) * 0.5f;
     } else {
         ref = cv::Point2f(r.faceBox.x + r.faceBox.width * 0.5f,

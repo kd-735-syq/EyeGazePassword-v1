@@ -415,6 +415,7 @@ int main(int argc, char** argv)
     bool loopVideo = false;     // --loop：循环播放视频，便于无摄像头验证标定
     bool noGui = false;         // --no-gui：不创建窗口/不渲染（CI 冒烟测试、纯算法验证用）
     bool pupilTest = false;     // --pupil-test：离线评测瞳孔定位后退出
+    std::string controlMode;    // --control fused|eye|head|relative：启动时的控制模式
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--camera" && i + 1 < argc)      { camIndex = std::atoi(argv[++i]); camSpecified = true; }
@@ -424,11 +425,16 @@ int main(int argc, char** argv)
         else if (a == "--loop")                   { loopVideo = true; }
         else if (a == "--no-gui")                 { noGui = true; }
         else if (a == "--pupil-test")             { pupilTest = true; }
+        else if (a == "--control" && i + 1 < argc) { controlMode = argv[++i]; }
     }
     if (pupilTest)
         return runPupilTest();
 
     GazeTracker tracker;
+    if (controlMode == "relative")     tracker.setControlMode(ControlMode::Relative);
+    else if (controlMode == "eye")     tracker.setControlMode(ControlMode::EyeOnly);
+    else if (controlMode == "head")    tracker.setControlMode(ControlMode::HeadOnly);
+    else if (controlMode == "fused")   tracker.setControlMode(ControlMode::Fused);
     std::string cascadeDir = findCascadeDir();
     if (cascadeDir.empty() || !tracker.load(cascadeDir)) {
         std::cerr << "[ERROR] cannot load haarcascades. Put xml files under data/haarcascades\n";
@@ -500,6 +506,15 @@ int main(int argc, char** argv)
     bool neutralCalibActive = false;   // 是否正在采集中性位置
     float neutralTimer = 0.0f;         // 已采集时长（秒）
     const float kNeutralDuration = 2.5f;   // 自然坐姿保持 2.5 秒
+
+    // --control relative 启动且中性位还没标过（没有 calibration.yml 中的中性位）：自动开始标定
+    if (tracker.controlMode() == ControlMode::Relative && !tracker.neutralCalibrated()) {
+        tracker.beginNeutralCalibration();
+        neutralCalibActive = true;
+        neutralTimer = 0.0f;
+        std::cout << "[NEUTRAL] calibrating: sit naturally for 2.5s\n" << std::flush;
+    }
+    std::cout << "[INFO] control mode: " << ctrlName(tracker.controlMode()) << "\n";
 
     cv::Mat frame;
     int frameNo = 0;
@@ -796,6 +811,15 @@ int main(int argc, char** argv)
             if (key == 'v' || key == 'V') toggleVoice();         // 标定中也可静音
             // 标定中忽略其它按键，避免误操作
         } else {
+            // 中性位标定中：ESC 只取消中性位标定（不退出程序）
+            if (neutralCalibActive && key == 27) {
+                neutralCalibActive = false;
+                neutralTimer = 0.0f;
+                tracker.beginNeutralCalibration();     // 清掉半截采样
+                tracker.resetRelativeSmooth();
+                std::cout << "[NEUTRAL] cancelled\n" << std::flush;
+                key = -1;
+            }
             if (key == 27 || key == 'q' || key == 'Q') break;    // ESC/Q 退出
 
             if (key == 'k' || key == 'K') {                      // 开始引导式标定
